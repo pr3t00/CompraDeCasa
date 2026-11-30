@@ -1,0 +1,207 @@
+{
+  "entities": {
+    "UserProfile": {
+      "title": "UserProfile",
+      "description": "Private profile for an authenticated user linking them to their couple workspace.",
+      "type": "object",
+      "properties": {
+        "uid": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "displayName": { "type": "string", "minLength": 1, "maxLength": 80 },
+        "email": { "type": "string", "format": "email", "maxLength": 160 },
+        "workspace_id": { "type": "string", "maxLength": 128 },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["uid", "displayName", "email", "workspace_id", "createdAt", "updatedAt"]
+    },
+    "InviteCode": {
+      "title": "InviteCode",
+      "description": "8-character invite code lookup document allowing a second partner to join a couple workspace.",
+      "type": "object",
+      "properties": {
+        "code": { "type": "string", "minLength": 8, "maxLength": 8, "pattern": "^[A-Z0-9]{8}$" },
+        "workspace_id": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "workspace_name": { "type": "string", "minLength": 1, "maxLength": 80 },
+        "owner_uid": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "member_count": { "type": "number" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["code", "workspace_id", "workspace_name", "owner_uid", "member_count", "createdAt", "updatedAt"]
+    },
+    "Workspace": {
+      "title": "Workspace",
+      "description": "Shared household space for up to 2 couple members.",
+      "type": "object",
+      "properties": {
+        "name": { "type": "string", "minLength": 1, "maxLength": 80 },
+        "invite_code": { "type": "string", "minLength": 8, "maxLength": 8, "pattern": "^[A-Z0-9]{8}$" },
+        "owner_uid": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "member_uids": { "type": "array", "description": "Max 2 member UIDs." },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["name", "invite_code", "owner_uid", "member_uids", "createdAt", "updatedAt"]
+    },
+    "WorkspaceMember": {
+      "title": "WorkspaceMember",
+      "description": "Non-PII display profile of a member within a household workspace.",
+      "type": "object",
+      "properties": {
+        "uid": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "displayName": { "type": "string", "minLength": 1, "maxLength": 80 },
+        "role": { "type": "string", "enum": ["owner", "partner"] },
+        "joinedAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["uid", "displayName", "role", "joinedAt", "updatedAt"]
+    },
+    "Sector": {
+      "title": "Sector",
+      "description": "Household area or supermarket aisle category (e.g., Cozinha, Geladeira, Banheiro, Lavanderia).",
+      "type": "object",
+      "properties": {
+        "workspace_id": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "name": { "type": "string", "minLength": 1, "maxLength": 60 },
+        "icon": { "type": "string", "minLength": 1, "maxLength": 40 },
+        "order_index": { "type": "number" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["workspace_id", "name", "icon", "order_index", "createdAt", "updatedAt"]
+    },
+    "BaseProduct": {
+      "title": "BaseProduct",
+      "description": "Canonical catalog product used for cross-brand monthly price comparison.",
+      "type": "object",
+      "properties": {
+        "workspace_id": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "name": { "type": "string", "minLength": 1, "maxLength": 100 },
+        "normalized_name": { "type": "string", "minLength": 1, "maxLength": 100 },
+        "sector_id": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "default_unit": { "type": "string", "enum": ["un", "kg", "pct", "L"] },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["workspace_id", "name", "normalized_name", "sector_id", "default_unit", "createdAt", "updatedAt"]
+    },
+    "ProductAlias": {
+      "title": "ProductAlias",
+      "description": "Receipt description to BaseProduct mapping learned automatically during invoice reconciliation.",
+      "type": "object",
+      "properties": {
+        "workspace_id": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "receipt_text": { "type": "string", "minLength": 1, "maxLength": 180 },
+        "normalized_text": { "type": "string", "minLength": 1, "maxLength": 180 },
+        "base_product_id": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["workspace_id", "receipt_text", "normalized_text", "base_product_id", "createdAt", "updatedAt"]
+    },
+    "Purchase": {
+      "title": "Purchase",
+      "description": "Shopping list or closed/completed grocery trip.",
+      "type": "object",
+      "properties": {
+        "workspace_id": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "date": { "type": "string", "pattern": "^\\d{4}-\\d{2}-\\d{2}$" },
+        "month": { "type": "string", "pattern": "^\\d{4}-\\d{2}$" },
+        "store_name": { "type": "string", "maxLength": 80 },
+        "purchase_type": { "type": "string", "enum": ["Compra Grande", "Carnes", "Verduras", "Extra"] },
+        "status": { "type": "string", "enum": ["open", "closed_pending_prices", "completed"] },
+        "total_paid": { "type": "number" },
+        "items_total": { "type": "number" },
+        "items_count": { "type": "number" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["workspace_id", "date", "month", "store_name", "purchase_type", "status", "total_paid", "items_total", "items_count", "createdAt", "updatedAt"]
+    },
+    "PurchaseItem": {
+      "title": "PurchaseItem",
+      "description": "Individual product entry in a shopping list or reconciled receipt, with denormalized reporting fields.",
+      "type": "object",
+      "properties": {
+        "workspace_id": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "purchase_id": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "base_product_id": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "receipt_description": { "type": "string", "maxLength": 180 },
+        "is_checked": { "type": "boolean" },
+        "quantity": { "type": "number" },
+        "unit_price": { "type": "number" },
+        "total_price": { "type": "number" },
+        "purchase_status": { "type": "string", "enum": ["open", "closed_pending_prices", "completed"] },
+        "date": { "type": "string", "pattern": "^\\d{4}-\\d{2}-\\d{2}$" },
+        "month": { "type": "string", "pattern": "^\\d{4}-\\d{2}$" },
+        "store_name": { "type": "string", "maxLength": 80 },
+        "purchase_type": { "type": "string", "enum": ["Compra Grande", "Carnes", "Verduras", "Extra"] },
+        "sector_id": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "sector_name": { "type": "string", "minLength": 1, "maxLength": 60 },
+        "product_name": { "type": "string", "minLength": 1, "maxLength": 100 },
+        "default_unit": { "type": "string", "enum": ["un", "kg", "pct", "L"] },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": [
+        "workspace_id",
+        "purchase_id",
+        "base_product_id",
+        "receipt_description",
+        "is_checked",
+        "quantity",
+        "unit_price",
+        "total_price",
+        "purchase_status",
+        "date",
+        "month",
+        "store_name",
+        "purchase_type",
+        "sector_id",
+        "sector_name",
+        "product_name",
+        "default_unit",
+        "createdAt",
+        "updatedAt"
+      ]
+    }
+  },
+  "firestore": {
+    "/users/{userId}": {
+      "schema": { "$ref": "#/entities/UserProfile" },
+      "description": "Private user profile with workspace link."
+    },
+    "/invite_codes/{code}": {
+      "schema": { "$ref": "#/entities/InviteCode" },
+      "description": "8-character invite code lookup for joining a couple workspace."
+    },
+    "/workspaces/{workspaceId}": {
+      "schema": { "$ref": "#/entities/Workspace" },
+      "description": "Couple household workspace (max 2 members)."
+    },
+    "/workspaces/{workspaceId}/members/{memberId}": {
+      "schema": { "$ref": "#/entities/WorkspaceMember" },
+      "description": "Non-PII display profiles of the 2 workspace members."
+    },
+    "/workspaces/{workspaceId}/sectors/{sectorId}": {
+      "schema": { "$ref": "#/entities/Sector" },
+      "description": "Household sectors/aisles belonging to the workspace."
+    },
+    "/workspaces/{workspaceId}/base_products/{productId}": {
+      "schema": { "$ref": "#/entities/BaseProduct" },
+      "description": "Canonical product catalog belonging to the workspace."
+    },
+    "/workspaces/{workspaceId}/product_aliases/{aliasId}": {
+      "schema": { "$ref": "#/entities/ProductAlias" },
+      "description": "Receipt text to base product mappings."
+    },
+    "/workspaces/{workspaceId}/purchases/{purchaseId}": {
+      "schema": { "$ref": "#/entities/Purchase" },
+      "description": "Shopping lists and grocery purchases."
+    },
+    "/workspaces/{workspaceId}/purchase_items/{itemId}": {
+      "schema": { "$ref": "#/entities/PurchaseItem" },
+      "description": "Line items with denormalized reporting fields."
+    }
+  }
+}

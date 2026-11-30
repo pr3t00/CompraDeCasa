@@ -1,0 +1,6 @@
+{
+  "name": "Despensa a Dois",
+  "description": "Gestão compartilhada de compras de supermercado, conciliação de notas fiscais e histórico de preços para casais.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

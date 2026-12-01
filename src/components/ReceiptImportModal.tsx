@@ -10,6 +10,7 @@ import {
   RotateCcw,
   Search,
   Sparkles,
+  Tag,
   X,
 } from 'lucide-react';
 import { useWorkspace } from '../context/WorkspaceContext';
@@ -105,6 +106,16 @@ export const ReceiptImportModal: React.FC<Props> = ({ purchase, onClose, onCompl
     () => round2(activeRows.reduce((sum, r) => sum + (Number.isFinite(r.totalPrice) ? r.totalPrice : 0), 0)),
     [activeRows]
   );
+  const totalDiscountSum = useMemo(
+    () =>
+      round2(
+        activeRows.reduce(
+          (sum, r) => sum + (Number.isFinite(r.discount) && r.discount > 0 ? r.discount : 0),
+          0
+        )
+      ),
+    [activeRows]
+  );
   const diff = useMemo(() => round2(itemsSum - totalPaid), [itemsSum, totalPaid]);
   const unlinkedCount = useMemo(
     () => activeRows.filter((r) => !r.baseProductId).length,
@@ -145,6 +156,7 @@ export const ReceiptImportModal: React.FC<Props> = ({ purchase, onClose, onCompl
         normalizedReceiptText: norm,
         quantity: item.quantity,
         unitPrice: item.unitPrice,
+        discount: item.discount,
         totalPrice: item.totalPrice,
         baseProductId: matchedId,
         matchedByAlias: !!matchedId,
@@ -164,6 +176,7 @@ export const ReceiptImportModal: React.FC<Props> = ({ purchase, onClose, onCompl
       normalizedReceiptText: 'ITEM MANUAL',
       quantity: 1,
       unitPrice: 0,
+      discount: 0,
       totalPrice: 0,
       baseProductId: null,
       matchedByAlias: false,
@@ -171,6 +184,48 @@ export const ReceiptImportModal: React.FC<Props> = ({ purchase, onClose, onCompl
     };
     setRows((prev) => [...prev, newRow]);
     if (step === 'paste') setStep('reconcile');
+  };
+
+  const handleDistributeDiffAsDiscount = () => {
+    if (diff <= 0.009 || itemsSum <= 0 || totalPaid < 0) return;
+    const eligible = activeRows.filter((r) => r.totalPrice > 0);
+    if (eligible.length === 0) return;
+
+    const shares = new Map<string, number>();
+    let allocated = 0;
+    let largestId = eligible[0].rowId;
+    let largestTotal = eligible[0].totalPrice;
+
+    for (const r of eligible) {
+      if (r.totalPrice > largestTotal) {
+        largestTotal = r.totalPrice;
+        largestId = r.rowId;
+      }
+      const share = Math.min(r.totalPrice, round2((r.totalPrice / itemsSum) * diff));
+      shares.set(r.rowId, share);
+      allocated = round2(allocated + share);
+    }
+
+    const remainder = round2(diff - allocated);
+    if (Math.abs(remainder) >= 0.005) {
+      const prevShare = shares.get(largestId) || 0;
+      const largestRow = eligible.find((r) => r.rowId === largestId)!;
+      const adjusted = Math.max(0, Math.min(largestRow.totalPrice, round2(prevShare + remainder)));
+      shares.set(largestId, adjusted);
+    }
+
+    setRows((prev) =>
+      prev.map((r) => {
+        const extra = shares.get(r.rowId);
+        if (!extra || extra <= 0) return r;
+        return {
+          ...r,
+          discount: round2(Math.max(0, (r.discount || 0) + extra)),
+          totalPrice: round2(Math.max(0, r.totalPrice - extra)),
+        };
+      })
+    );
+    setConfirmDiffWarning(false);
   };
 
   const updateRow = (rowId: string, patch: Partial<ReconciliationRow>) => {
@@ -438,7 +493,7 @@ export const ReceiptImportModal: React.FC<Props> = ({ purchase, onClose, onCompl
                   rows={9}
                   value={rawText}
                   onChange={(e) => setRawText(e.target.value)}
-                  placeholder={`Exemplo:\nARROZ TIO JOAO TP1 5KG | 1 | 28.90 | 28.90\nPEITO DE FRANGO RESF | 1.350 | 18.90 | 25.52\nSABAO EM PO OMO 1.6KG | 2 | 22.50 | 45.00`}
+                  placeholder={`Exemplo (5ª coluna de desconto opcional):\nARROZ TIO JOAO TP1 5KG | 1 | 28.90 | 28.90 | 0.00\nSALS.PERDIGAO H.DOG KG | 0.672 | 12.69 | 8.53 | 3.16\nSABAO EM PO OMO 1.6KG | 2 | 22.50 | 45.00`}
                   className="w-full p-4 rounded-xl bg-[#0F172A] border border-[#2E3646] font-mono-num text-xs sm:text-sm text-slate-100 placeholder:text-slate-600 focus:outline-none focus:border-emerald-500 leading-relaxed"
                 />
 
@@ -668,60 +723,112 @@ export const ReceiptImportModal: React.FC<Props> = ({ purchase, onClose, onCompl
                         </div>
                       )}
 
-                      {/* Numeric values: Qty, Unit Price, Total Price */}
+                      {/* Numeric values: Qty, Unit Price, Discount, Final Total */}
                       {!row.isIgnored && (
-                        <div className="grid grid-cols-3 gap-2.5 pt-1">
-                          <div className="space-y-1">
-                            <label className="block text-[11px] text-slate-400">Qtd</label>
-                            <input
-                              type="number"
-                              step="any"
-                              min="0.001"
-                              value={row.quantity}
-                              onChange={(e) => {
-                                const q = parseFloat(e.target.value);
-                                const safeQ = Number.isFinite(q) ? round3(Math.max(0, q)) : 0;
-                                updateRow(row.rowId, {
-                                  quantity: safeQ,
-                                  totalPrice: round2(safeQ * row.unitPrice),
-                                });
-                              }}
-                              className="w-full min-h-[40px] px-2.5 rounded-lg bg-[#0F172A] border border-[#2E3646] font-mono-num text-xs sm:text-sm text-slate-100 focus:outline-none focus:border-emerald-500"
-                            />
+                        <div className="space-y-1.5 pt-1">
+                          <div className="grid grid-cols-2 sm:grid-cols-4 gap-2.5">
+                            <div className="space-y-1">
+                              <label className="block text-[11px] text-slate-400">Qtd</label>
+                              <input
+                                type="number"
+                                step="any"
+                                min="0.001"
+                                value={row.quantity}
+                                onChange={(e) => {
+                                  const q = parseFloat(e.target.value);
+                                  const safeQ = Number.isFinite(q) ? round3(Math.max(0, q)) : 0;
+                                  const gross = round2(safeQ * row.unitPrice);
+                                  const safeDisc = Math.min(gross, Math.max(0, row.discount || 0));
+                                  updateRow(row.rowId, {
+                                    quantity: safeQ,
+                                    discount: safeDisc,
+                                    totalPrice: round2(Math.max(0, gross - safeDisc)),
+                                  });
+                                }}
+                                className="w-full min-h-[40px] px-2.5 rounded-lg bg-[#0F172A] border border-[#2E3646] font-mono-num text-xs sm:text-sm text-slate-100 focus:outline-none focus:border-emerald-500"
+                              />
+                            </div>
+                            <div className="space-y-1">
+                              <label className="block text-[11px] text-slate-400">Unit. bruto (R$)</label>
+                              <input
+                                type="number"
+                                step="0.01"
+                                min="0"
+                                value={row.unitPrice}
+                                onChange={(e) => {
+                                  const up = parseFloat(e.target.value);
+                                  const safeUp = Number.isFinite(up) ? round2(Math.max(0, up)) : 0;
+                                  const gross = round2(row.quantity * safeUp);
+                                  const safeDisc = Math.min(gross, Math.max(0, row.discount || 0));
+                                  updateRow(row.rowId, {
+                                    unitPrice: safeUp,
+                                    discount: safeDisc,
+                                    totalPrice: round2(Math.max(0, gross - safeDisc)),
+                                  });
+                                }}
+                                className="w-full min-h-[40px] px-2.5 rounded-lg bg-[#0F172A] border border-[#2E3646] font-mono-num text-xs sm:text-sm text-slate-100 focus:outline-none focus:border-emerald-500"
+                              />
+                            </div>
+                            <div className="space-y-1">
+                              <label className="block text-[11px] text-slate-400">Desconto (R$)</label>
+                              <input
+                                type="number"
+                                step="0.01"
+                                min="0"
+                                value={row.discount}
+                                onChange={(e) => {
+                                  const d = parseFloat(e.target.value);
+                                  const rawDisc = Number.isFinite(d) ? round2(Math.max(0, d)) : 0;
+                                  const gross = round2(row.quantity * row.unitPrice);
+                                  const safeDisc = gross > 0 ? Math.min(gross, rawDisc) : rawDisc;
+                                  updateRow(row.rowId, {
+                                    discount: safeDisc,
+                                    totalPrice:
+                                      gross > 0
+                                        ? round2(Math.max(0, gross - safeDisc))
+                                        : row.totalPrice,
+                                  });
+                                }}
+                                className={`w-full min-h-[40px] px-2.5 rounded-lg bg-[#0F172A] border font-mono-num text-xs sm:text-sm focus:outline-none focus:border-emerald-500 ${
+                                  row.discount > 0
+                                    ? 'border-emerald-500/50 text-emerald-400 font-semibold'
+                                    : 'border-[#2E3646] text-slate-300'
+                                }`}
+                              />
+                            </div>
+                            <div className="space-y-1">
+                              <label className="block text-[11px] text-slate-400">
+                                Total c/ desc. (R$)
+                              </label>
+                              <input
+                                type="number"
+                                step="0.01"
+                                min="0"
+                                value={row.totalPrice}
+                                onChange={(e) => {
+                                  const tp = parseFloat(e.target.value);
+                                  const safeTp = Number.isFinite(tp) ? round2(Math.max(0, tp)) : 0;
+                                  const gross = round2(row.quantity * row.unitPrice);
+                                  const inferredDiscount =
+                                    gross > 0 && safeTp < gross ? round2(gross - safeTp) : 0;
+                                  updateRow(row.rowId, {
+                                    totalPrice: safeTp,
+                                    discount: inferredDiscount,
+                                  });
+                                }}
+                                className="w-full min-h-[40px] px-2.5 rounded-lg bg-[#0F172A] border border-[#2E3646] font-mono-num text-xs sm:text-sm font-semibold text-emerald-400 focus:outline-none focus:border-emerald-500"
+                              />
+                            </div>
                           </div>
-                          <div className="space-y-1">
-                            <label className="block text-[11px] text-slate-400">Unitário (R$)</label>
-                            <input
-                              type="number"
-                              step="0.01"
-                              min="0"
-                              value={row.unitPrice}
-                              onChange={(e) => {
-                                const up = parseFloat(e.target.value);
-                                const safeUp = Number.isFinite(up) ? round2(Math.max(0, up)) : 0;
-                                updateRow(row.rowId, {
-                                  unitPrice: safeUp,
-                                  totalPrice: round2(row.quantity * safeUp),
-                                });
-                              }}
-                              className="w-full min-h-[40px] px-2.5 rounded-lg bg-[#0F172A] border border-[#2E3646] font-mono-num text-xs sm:text-sm text-slate-100 focus:outline-none focus:border-emerald-500"
-                            />
-                          </div>
-                          <div className="space-y-1">
-                            <label className="block text-[11px] text-slate-400">Total (R$)</label>
-                            <input
-                              type="number"
-                              step="0.01"
-                              min="0"
-                              value={row.totalPrice}
-                              onChange={(e) => {
-                                const tp = parseFloat(e.target.value);
-                                const safeTp = Number.isFinite(tp) ? round2(Math.max(0, tp)) : 0;
-                                updateRow(row.rowId, { totalPrice: safeTp });
-                              }}
-                              className="w-full min-h-[40px] px-2.5 rounded-lg bg-[#0F172A] border border-[#2E3646] font-mono-num text-xs sm:text-sm font-semibold text-emerald-400 focus:outline-none focus:border-emerald-500"
-                            />
-                          </div>
+
+                          {row.discount > 0 && row.quantity > 0 && (
+                            <p className="text-[11px] text-emerald-400 font-mono-num">
+                              Unit. final com desconto:{' '}
+                              {formatBRL(round2(row.totalPrice / row.quantity))}
+                              {linkedProduct ? `/${linkedProduct.default_unit}` : ''} · economizou{' '}
+                              {formatBRL(row.discount)}
+                            </p>
+                          )}
                         </div>
                       )}
                     </div>
@@ -764,13 +871,21 @@ export const ReceiptImportModal: React.FC<Props> = ({ purchase, onClose, onCompl
             )}
 
             <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
-              <div className="flex flex-wrap items-center gap-x-4 gap-y-1 text-xs sm:text-sm">
+              <div className="flex flex-wrap items-center gap-x-4 gap-y-1.5 text-xs sm:text-sm">
                 <div>
                   <span className="text-slate-400">Soma itens: </span>
                   <span className="font-mono-num font-semibold text-slate-100">
                     {formatBRL(itemsSum)}
                   </span>
                 </div>
+                {totalDiscountSum > 0 && (
+                  <div>
+                    <span className="text-slate-400">Descontos: </span>
+                    <span className="font-mono-num font-semibold text-emerald-400">
+                      -{formatBRL(totalDiscountSum)}
+                    </span>
+                  </div>
+                )}
                 <div>
                   <span className="text-slate-400">Total pago: </span>
                   <span className="font-mono-num font-semibold text-slate-100">
@@ -792,6 +907,16 @@ export const ReceiptImportModal: React.FC<Props> = ({ purchase, onClose, onCompl
                     ? `Faltam ${formatBRL(Math.abs(diff))}`
                     : `Sobram ${formatBRL(diff)}`}
                 </div>
+                {diff > 0.009 && itemsSum > 0 && totalPaidRaw.trim() !== '' && (
+                  <button
+                    type="button"
+                    onClick={handleDistributeDiffAsDiscount}
+                    className="min-h-[32px] px-2.5 rounded-lg bg-emerald-500/15 hover:bg-emerald-500/25 border border-emerald-500/40 text-emerald-300 text-xs font-medium inline-flex items-center gap-1.5 cursor-pointer"
+                  >
+                    <Tag className="w-3.5 h-3.5" />
+                    <span>Ratear {formatBRL(diff)} como desconto</span>
+                  </button>
+                )}
               </div>
 
               <button

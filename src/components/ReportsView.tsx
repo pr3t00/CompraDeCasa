@@ -91,10 +91,97 @@ export const ReportsView: React.FC = () => {
     [purchases]
   );
 
-  const completedItems = useMemo(
-    () => purchaseItems.filter((i) => i.purchase_status === 'completed'),
-    [purchaseItems]
-  );
+  // Derive effective discounted item values so ALL reports use final paid values after discount.
+  // - New purchases with per-item discounts already store net total_price & effective unit_price.
+  // - Older/unallocated purchases where total_paid < items_total proportionally apply the
+  //   checkout discount across that purchase's items (exact to the cent).
+  const completedItems = useMemo(() => {
+    const rawCompleted = purchaseItems.filter((i) => i.purchase_status === 'completed');
+    const purchasesById = new Map(completedPurchases.map((p) => [p.id, p]));
+    const itemsByPurchase = new Map<string, PurchaseItem[]>();
+
+    for (const it of rawCompleted) {
+      const list = itemsByPurchase.get(it.purchase_id) || [];
+      list.push(it);
+      itemsByPurchase.set(it.purchase_id, list);
+    }
+
+    const effective: PurchaseItem[] = [];
+
+    itemsByPurchase.forEach((items, purchaseId) => {
+      const p = purchasesById.get(purchaseId);
+      const rawItemsSum = round2(items.reduce((s, it) => s + Math.max(0, it.total_price), 0));
+      const hasUnallocatedDiscount =
+        !!p &&
+        rawItemsSum > 0 &&
+        p.total_paid >= 0 &&
+        p.total_paid < rawItemsSum - 0.005;
+
+      if (!hasUnallocatedDiscount || !p) {
+        for (const it of items) {
+          const safeUnit =
+            it.unit_price > 0
+              ? it.unit_price
+              : it.quantity > 0
+              ? round2(it.total_price / it.quantity)
+              : 0;
+          effective.push({
+            ...it,
+            unit_price: safeUnit,
+            discount: round2(Math.max(0, it.discount || 0)),
+          });
+        }
+        return;
+      }
+
+      const unallocated = round2(rawItemsSum - p.total_paid);
+      const shares = new Map<string, number>();
+      let allocated = 0;
+      let largestId = items[0].id;
+      let largestTotal = items[0].total_price;
+
+      for (const it of items) {
+        if (it.total_price > largestTotal) {
+          largestTotal = it.total_price;
+          largestId = it.id;
+        }
+        const share = Math.min(
+          Math.max(0, it.total_price),
+          round2((Math.max(0, it.total_price) / rawItemsSum) * unallocated)
+        );
+        shares.set(it.id, share);
+        allocated = round2(allocated + share);
+      }
+
+      const remainder = round2(unallocated - allocated);
+      if (Math.abs(remainder) >= 0.005) {
+        const largestItem = items.find((it) => it.id === largestId)!;
+        const prevShare = shares.get(largestId) || 0;
+        const adjusted = Math.max(
+          0,
+          Math.min(Math.max(0, largestItem.total_price), round2(prevShare + remainder))
+        );
+        shares.set(largestId, adjusted);
+      }
+
+      for (const it of items) {
+        const extraDisc = shares.get(it.id) || 0;
+        const netTotal = round2(Math.max(0, it.total_price - extraDisc));
+        const netUnit =
+          it.quantity > 0
+            ? round2(netTotal / it.quantity)
+            : round2(Math.max(0, it.unit_price));
+        effective.push({
+          ...it,
+          total_price: netTotal,
+          unit_price: netUnit,
+          discount: round2(Math.max(0, (it.discount || 0) + extraDisc)),
+        });
+      }
+    });
+
+    return effective;
+  }, [purchaseItems, completedPurchases]);
 
   // Available months for dropdown selectors (at least last 12 months + any older data months)
   const monthOptions = useMemo(() => {
@@ -186,9 +273,12 @@ export const ReportsView: React.FC = () => {
     [filteredItems, compareSet]
   );
 
-  // KPI Metrics (when sectorFilter === 'all', use purchase total_paid if matching purchases exist? Wait: items total is exact when filtering by sector! Let's stay consistent: sum of filtered items' total_price so sector/product sums match 100% — and count distinct purchase_ids!)
+  // KPI Metrics (sum of effective net discounted item totals so sector/product sums match 100%)
   const kpis = useMemo(() => {
     const primaryTotal = round2(primaryItems.reduce((s, it) => s + it.total_price, 0));
+    const totalDiscounts = round2(
+      primaryItems.reduce((s, it) => s + Math.max(0, it.discount || 0), 0)
+    );
     const primaryPurchaseIds = new Set(primaryItems.map((it) => it.purchase_id));
 
     let compareTotal = round2(compareItems.reduce((s, it) => s + it.total_price, 0));
@@ -208,6 +298,7 @@ export const ReportsView: React.FC = () => {
 
     return {
       primaryTotal,
+      totalDiscounts,
       purchaseCount: primaryPurchaseIds.size,
       compareTotal,
       hasComparison,
@@ -446,7 +537,7 @@ export const ReportsView: React.FC = () => {
       <div>
         <h1 className="font-display text-2xl font-bold text-slate-50">Relatórios e Comparativos</h1>
         <p className="text-sm text-slate-400 mt-0.5">
-          Análise baseada em compras concluídas · valores absolutos em R$
+          Análise baseada em compras concluídas · valores finais com desconto em R$
         </p>
       </div>
 
@@ -667,6 +758,11 @@ export const ReportsView: React.FC = () => {
               {periodMode !== 'evolution' && (
                 <p className="text-xs text-slate-400 font-mono-num">
                   Ref. ({periodSpec.compareLabel}): {formatBRL(kpis.compareTotal)}
+                </p>
+              )}
+              {kpis.totalDiscounts > 0 && (
+                <p className="text-xs text-emerald-400 font-mono-num">
+                  Descontos aplicados: -{formatBRL(kpis.totalDiscounts)}
                 </p>
               )}
             </div>
@@ -1309,6 +1405,12 @@ export const ReportsView: React.FC = () => {
                         )}
                         <p className="text-xs text-slate-500">
                           {it.purchase_type} · {formatQty(it.quantity, it.default_unit)}
+                          {(it.discount || 0) > 0 && (
+                            <span className="text-emerald-400 font-mono-num">
+                              {' '}
+                              · Desc. -{formatBRL(it.discount || 0)}
+                            </span>
+                          )}
                         </p>
                       </div>
                       <div className="text-right font-mono-num shrink-0">

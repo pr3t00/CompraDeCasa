@@ -810,6 +810,10 @@ export async function completeReceiptReconciliation(params: {
 
   const purchaseId = existingPurchase ? existingPurchase.id : generateId('pur');
   const itemsTotal = round2(activeRows.reduce((acc, r) => acc + r.totalPrice, 0));
+  const itemsDiscountSum = round2(activeRows.reduce((acc, r) => acc + Math.max(0, r.discount || 0), 0));
+  // If register total_paid is still slightly lower than itemsTotal, include that extra discount in total_discount
+  const extraCheckoutDiscount = itemsTotal > totalPaid ? round2(itemsTotal - totalPaid) : 0;
+  const totalDiscount = round2(itemsDiscountSum + extraCheckoutDiscount);
 
   const ops: Array<(b: WriteBatch) => void> = [];
 
@@ -823,6 +827,7 @@ export async function completeReceiptReconciliation(params: {
         purchase_type: header.purchase_type,
         status: 'completed',
         total_paid: totalPaid,
+        total_discount: totalDiscount,
         items_total: itemsTotal,
         items_count: activeRows.length,
         updatedAt: serverTimestamp(),
@@ -838,6 +843,7 @@ export async function completeReceiptReconciliation(params: {
         purchase_type: header.purchase_type,
         status: 'completed',
         total_paid: totalPaid,
+        total_discount: totalDiscount,
         items_total: itemsTotal,
         items_count: activeRows.length,
         createdAt: serverTimestamp(),
@@ -892,6 +898,13 @@ export async function completeReceiptReconciliation(params: {
     const sectorName = sector?.name || 'Outros';
     const sectorId = sector?.id || product.sector_id;
 
+    const safeQty = round3(Math.max(0.001, row.quantity));
+    const safeDiscount = round2(Math.max(0, row.discount || 0));
+    const safeNetTotal = round2(Math.max(0, row.totalPrice));
+    // Store effective unit price AFTER discount so price comparisons & charts reflect actual paid unit price
+    const effectiveUnitPrice =
+      safeDiscount > 0 ? round2(safeNetTotal / safeQty) : round2(Math.max(0, row.unitPrice));
+
     const candidates = availableExistingByProduct.get(product.id);
     const matchedItem = candidates && candidates.length > 0 ? candidates.shift()! : null;
 
@@ -902,9 +915,10 @@ export async function completeReceiptReconciliation(params: {
           base_product_id: product.id,
           receipt_description: sanitizeStr(row.receiptDescription, FIELD_LIMITS.RECEIPT_TEXT_MAX),
           is_checked: true,
-          quantity: round3(Math.max(0.001, row.quantity)),
-          unit_price: round2(Math.max(0, row.unitPrice)),
-          total_price: round2(Math.max(0, row.totalPrice)),
+          quantity: safeQty,
+          unit_price: effectiveUnitPrice,
+          discount: safeDiscount,
+          total_price: safeNetTotal,
           purchase_status: 'completed',
           date: header.date,
           month,
@@ -926,9 +940,10 @@ export async function completeReceiptReconciliation(params: {
           base_product_id: product.id,
           receipt_description: sanitizeStr(row.receiptDescription, FIELD_LIMITS.RECEIPT_TEXT_MAX),
           is_checked: true,
-          quantity: round3(Math.max(0.001, row.quantity)),
-          unit_price: round2(Math.max(0, row.unitPrice)),
-          total_price: round2(Math.max(0, row.totalPrice)),
+          quantity: safeQty,
+          unit_price: effectiveUnitPrice,
+          discount: safeDiscount,
+          total_price: safeNetTotal,
           purchase_status: 'completed',
           date: header.date,
           month,

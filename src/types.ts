@@ -20,7 +20,7 @@ export const PURCHASE_TYPES: PurchaseType[] = [
 ];
 
 export const GEMINI_RECEIPT_PROMPT =
-  'Extraia todos os itens desta nota fiscal no formato exato de uma linha por produto, separados por barra vertical (|), sem cabeçalho e sem texto extra: DESCRICAO_DO_PRODUTO | QUANTIDADE | PRECO_UNITARIO | PRECO_TOTAL. Use ponto para decimais (ex: 1.350 ou 19.90).';
+  'Extraia todos os itens desta nota fiscal no formato exato de uma linha por produto, separados por barra vertical (|), sem cabeçalho e sem texto extra: DESCRICAO_DO_PRODUTO | QUANTIDADE | PRECO_UNITARIO | PRECO_TOTAL | DESCONTO. Se houver "desconto sobre o item", informe o valor positivo na coluna DESCONTO (caso contrário informe 0). Use ponto para decimais (ex: 1.350 ou 19.90).';
 
 export const SEED_SECTORS: { name: string; icon: string; order_index: number }[] = [
   { name: 'Cozinha', icon: 'utensils', order_index: 0 },
@@ -107,6 +107,7 @@ export interface Purchase {
   purchase_type: PurchaseType;
   status: PurchaseStatus;
   total_paid: number;
+  total_discount?: number;
   items_total: number;
   items_count: number;
   createdAt?: Timestamp;
@@ -122,6 +123,7 @@ export interface PurchaseItem {
   is_checked: boolean;
   quantity: number;
   unit_price: number;
+  discount?: number;
   total_price: number;
   purchase_status: PurchaseStatus;
   date: string;
@@ -142,6 +144,7 @@ export interface ParsedReceiptLine {
   description: string;
   quantity: number;
   unitPrice: number;
+  discount: number;
   totalPrice: number;
 }
 
@@ -155,8 +158,9 @@ export interface ReconciliationRow {
   receiptDescription: string;
   normalizedReceiptText: string;
   quantity: number;
-  unitPrice: number;
-  totalPrice: number;
+  unitPrice: number; // gross unit price shown on receipt
+  discount: number; // positive discount amount in R$
+  totalPrice: number; // final net total paid for this item (after discount)
   baseProductId: string | null;
   matchedByAlias: boolean;
   isIgnored: boolean;

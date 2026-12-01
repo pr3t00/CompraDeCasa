@@ -194,6 +194,7 @@ export const HistoryView: React.FC<Props> = ({ onOpenReceiptImport, onClonedToNe
           {filteredPurchases.map((p) => {
             const isPending = p.status === 'closed_pending_prices';
             const diff = round2((p.items_total || 0) - (p.total_paid || 0));
+            const discountAmount = round2(p.total_discount || 0);
             return (
               <div
                 key={p.id}
@@ -221,8 +222,14 @@ export const HistoryView: React.FC<Props> = ({ onOpenReceiptImport, onClonedToNe
                       {isPending && (
                         <span className="text-amber-400 font-medium"> · Aguardando nota</span>
                       )}
+                      {!isPending && discountAmount > 0 && (
+                        <span className="text-emerald-400 font-mono-num">
+                          {' '}
+                          · Desc. -{formatBRL(discountAmount)}
+                        </span>
+                      )}
                       {!isPending && Math.abs(diff) >= 0.01 && (
-                        <span className="text-amber-400">
+                        <span className="text-amber-400 font-mono-num">
                           {' '}
                           · Dif. {formatBRL(Math.abs(diff))}
                         </span>
@@ -285,7 +292,7 @@ export const HistoryView: React.FC<Props> = ({ onOpenReceiptImport, onClonedToNe
             </div>
 
             {/* Summary Metrics Strip */}
-            <div className="px-6 py-3.5 bg-[#162032] border-b border-[#2E3646] grid grid-cols-3 gap-4 shrink-0">
+            <div className="px-6 py-3.5 bg-[#162032] border-b border-[#2E3646] grid grid-cols-2 sm:grid-cols-4 gap-4 shrink-0">
               <div>
                 <p className="text-[11px] text-slate-400">Total pago</p>
                 <p className="font-mono-num text-base font-bold text-slate-50">
@@ -299,6 +306,31 @@ export const HistoryView: React.FC<Props> = ({ onOpenReceiptImport, onClonedToNe
                     ? formatBRL(selectedPurchase.items_total)
                     : '—'}
                 </p>
+              </div>
+              <div>
+                <p className="text-[11px] text-slate-400">Descontos</p>
+                {selectedPurchase.status === 'completed' ? (
+                  (() => {
+                    const savedDiscount = round2(selectedPurchase.total_discount || 0);
+                    const inferredDiscount =
+                      savedDiscount > 0
+                        ? savedDiscount
+                        : selectedPurchase.items_total > selectedPurchase.total_paid
+                        ? round2(selectedPurchase.items_total - selectedPurchase.total_paid)
+                        : 0;
+                    return (
+                      <p
+                        className={`font-mono-num text-base font-semibold ${
+                          inferredDiscount > 0 ? 'text-emerald-400' : 'text-slate-400'
+                        }`}
+                      >
+                        {inferredDiscount > 0 ? `-${formatBRL(inferredDiscount)}` : 'R$ 0,00'}
+                      </p>
+                    );
+                  })()
+                ) : (
+                  <p className="text-sm text-slate-500">—</p>
+                )}
               </div>
               <div>
                 <p className="text-[11px] text-slate-400">Diferença</p>
@@ -343,6 +375,12 @@ export const HistoryView: React.FC<Props> = ({ onOpenReceiptImport, onClonedToNe
                         {selectedPurchase.status === 'completed' && item.unit_price > 0
                           ? ` × ${formatBRL(item.unit_price)}`
                           : ''}
+                        {selectedPurchase.status === 'completed' && (item.discount || 0) > 0 && (
+                          <span className="text-emerald-400 font-mono-num">
+                            {' '}
+                            · Desc. -{formatBRL(item.discount || 0)}
+                          </span>
+                        )}
                       </p>
                       {item.receipt_description && (
                         <p className="font-mono-num text-[11px] text-slate-500 truncate mt-0.5">

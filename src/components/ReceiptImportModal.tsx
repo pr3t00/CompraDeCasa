@@ -441,9 +441,9 @@ export const ReceiptImportModal: React.FC<Props> = ({ purchase, onClose, onCompl
           </div>
 
           {errorMsg && (
-            <div className="rounded-xl bg-rose-500/10 border border-rose-500/30 p-3.5 text-sm text-rose-200 flex items-start gap-2.5">
+            <div className="rounded-xl bg-rose-500/10 border border-rose-500/30 p-3.5 text-sm text-rose-200 flex items-start gap-2.5 overflow-hidden">
               <AlertTriangle className="w-4 h-4 text-rose-400 shrink-0 mt-0.5" />
-              <span>{errorMsg}</span>
+              <span className="min-w-0 break-words">{errorMsg}</span>
             </div>
           )}
 

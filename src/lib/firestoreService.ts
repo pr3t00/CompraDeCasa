@@ -36,22 +36,52 @@ function sanitizeStr(val: string, maxLen: number): string {
   return val.trim().replace(/\s+/g, ' ').slice(0, maxLen);
 }
 
+function clampNumber(val: number, min: number, max: number, fallback = 0): number {
+  if (!Number.isFinite(val)) return fallback;
+  return Math.min(max, Math.max(min, val));
+}
+
 /**
- * Helper to commit arbitrary numbers of write operations in safe <= 450 chunks
- * (Firestore limit is 500 ops per WriteBatch).
+ * Helper to commit arbitrary numbers of write operations in small batches that stay
+ * strictly below Firestore's 20 document-access calls (`get`/`exists`/`existsAfter`)
+ * Security Rules limit per WriteBatch.
+ *
+ * Each purchase_item create can evaluate up to 4 rule access calls, so 4 ops/batch
+ * guarantees <= 16 rule calls per WriteBatch. Waves of 5 batches run concurrently
+ * for fast commits on large (50–200+ item) grocery receipts.
  */
 async function commitChunked(
   ops: Array<(batch: WriteBatch) => void>,
   operationType: OperationType,
-  path: string
+  path: string,
+  options?: { chunkSize?: number; parallel?: boolean }
 ): Promise<void> {
-  const CHUNK_SIZE = 450;
+  if (ops.length === 0) return;
+  const chunkSize = options?.chunkSize ?? 4;
+  const parallel = options?.parallel ?? false;
+
+  const chunks: Array<Array<(batch: WriteBatch) => void>> = [];
+  for (let i = 0; i < ops.length; i += chunkSize) {
+    chunks.push(ops.slice(i, i + chunkSize));
+  }
+
+  const commitSlice = async (slice: Array<(batch: WriteBatch) => void>) => {
+    const batch = writeBatch(db);
+    slice.forEach((fn) => fn(batch));
+    await batch.commit();
+  };
+
   try {
-    for (let i = 0; i < ops.length; i += CHUNK_SIZE) {
-      const batch = writeBatch(db);
-      const slice = ops.slice(i, i + CHUNK_SIZE);
-      slice.forEach((fn) => fn(batch));
-      await batch.commit();
+    if (parallel) {
+      const CONCURRENCY = 5;
+      for (let i = 0; i < chunks.length; i += CONCURRENCY) {
+        const wave = chunks.slice(i, i + CONCURRENCY);
+        await Promise.all(wave.map(commitSlice));
+      }
+    } else {
+      for (const slice of chunks) {
+        await commitSlice(slice);
+      }
     }
   } catch (error) {
     handleFirestoreError(error, operationType, path);
@@ -809,63 +839,73 @@ export async function completeReceiptReconciliation(params: {
   }
 
   const purchaseId = existingPurchase ? existingPurchase.id : generateId('pur');
-  const itemsTotal = round2(activeRows.reduce((acc, r) => acc + r.totalPrice, 0));
-  const itemsDiscountSum = round2(activeRows.reduce((acc, r) => acc + Math.max(0, r.discount || 0), 0));
+  const purchasePath = `workspaces/${workspaceId}/purchases/${purchaseId}`;
+  const itemsTotal = round2(
+    clampNumber(
+      activeRows.reduce((acc, r) => acc + clampNumber(r.totalPrice, 0, 1000000, 0), 0),
+      0,
+      1000000,
+      0
+    )
+  );
+  const itemsDiscountSum = round2(
+    clampNumber(
+      activeRows.reduce((acc, r) => acc + clampNumber(r.discount || 0, 0, 1000000, 0), 0),
+      0,
+      1000000,
+      0
+    )
+  );
   // If register total_paid is still slightly lower than itemsTotal, include that extra discount in total_discount
   const extraCheckoutDiscount = itemsTotal > totalPaid ? round2(itemsTotal - totalPaid) : 0;
-  const totalDiscount = round2(itemsDiscountSum + extraCheckoutDiscount);
+  const totalDiscount = round2(clampNumber(itemsDiscountSum + extraCheckoutDiscount, 0, 1000000, 0));
 
-  const ops: Array<(b: WriteBatch) => void> = [];
-
-  // 1. Purchase document create or update -> completed
-  if (existingPurchase) {
-    ops.push((b) =>
-      b.update(doc(db, 'workspaces', workspaceId, 'purchases', purchaseId), {
-        date: header.date,
-        month,
-        store_name: cleanStore,
-        purchase_type: header.purchase_type,
-        status: 'completed',
-        total_paid: totalPaid,
-        total_discount: totalDiscount,
-        items_total: itemsTotal,
-        items_count: activeRows.length,
-        updatedAt: serverTimestamp(),
-      })
-    );
-  } else {
-    ops.push((b) =>
-      b.set(doc(db, 'workspaces', workspaceId, 'purchases', purchaseId), {
+  // Step 1: Ensure the purchase document exists in Firestore BEFORE creating purchase_items
+  // in chunked batches (purchase_items rules validate existsAfter on the parent purchase).
+  // For Fluxo C (direct receipt), create as 'closed_pending_prices' first and mark 'completed'
+  // only after all items & aliases succeed so a network drop never leaves an incomplete 'completed' purchase.
+  if (!existingPurchase) {
+    try {
+      const now = serverTimestamp();
+      await setDoc(doc(db, 'workspaces', workspaceId, 'purchases', purchaseId), {
         workspace_id: workspaceId,
         date: header.date,
         month,
         store_name: cleanStore,
         purchase_type: header.purchase_type,
-        status: 'completed',
+        status: 'closed_pending_prices',
         total_paid: totalPaid,
         total_discount: totalDiscount,
         items_total: itemsTotal,
         items_count: activeRows.length,
-        createdAt: serverTimestamp(),
-        updatedAt: serverTimestamp(),
-      })
-    );
+        createdAt: now,
+        updatedAt: now,
+      });
+    } catch (error) {
+      handleFirestoreError(error, OperationType.CREATE, purchasePath);
+    }
   }
 
-  // 2. Save/update new product_aliases automatically (deduplicated by normalized text)
+  // Step 2: Build alias & item operations and commit in safe 4-op chunks (<= 16 rule calls/batch)
+  const itemAndAliasOps: Array<(b: WriteBatch) => void> = [];
+
+  // 2a. Save/update new product_aliases automatically (deduplicated by normalized text)
   const handledAliases = new Set<string>();
   for (const row of activeRows) {
     const norm = normalizeReceiptText(row.receiptDescription);
     if (!norm || handledAliases.has(norm)) continue;
     handledAliases.add(norm);
 
+    const cleanReceiptText = sanitizeStr(row.receiptDescription, FIELD_LIMITS.RECEIPT_TEXT_MAX);
+    if (!cleanReceiptText) continue;
+
     const existingAlias = aliasesByNormalizedText[norm];
     if (!existingAlias) {
       const aliasId = generateId('als');
-      ops.push((b) =>
+      itemAndAliasOps.push((b) =>
         b.set(doc(db, 'workspaces', workspaceId, 'product_aliases', aliasId), {
           workspace_id: workspaceId,
-          receipt_text: sanitizeStr(row.receiptDescription, FIELD_LIMITS.RECEIPT_TEXT_MAX),
+          receipt_text: cleanReceiptText,
           normalized_text: norm.slice(0, FIELD_LIMITS.RECEIPT_TEXT_MAX),
           base_product_id: row.baseProductId!,
           createdAt: serverTimestamp(),
@@ -873,7 +913,7 @@ export async function completeReceiptReconciliation(params: {
         })
       );
     } else if (existingAlias.base_product_id !== row.baseProductId) {
-      ops.push((b) =>
+      itemAndAliasOps.push((b) =>
         b.update(doc(db, 'workspaces', workspaceId, 'product_aliases', existingAlias.id), {
           base_product_id: row.baseProductId!,
           updatedAt: serverTimestamp(),
@@ -882,7 +922,7 @@ export async function completeReceiptReconciliation(params: {
     }
   }
 
-  // 3. Match existing purchase_items by base_product_id (1-to-1 greedy match), update matched, create extra, delete unmatched checklist leftovers
+  // 2b. Match existing purchase_items by base_product_id (1-to-1 greedy match), update matched, create extra, delete unmatched checklist leftovers
   const availableExistingByProduct = new Map<string, PurchaseItem[]>();
   existingItems.forEach((it) => {
     const arr = availableExistingByProduct.get(it.base_product_id) ?? [];
@@ -895,22 +935,24 @@ export async function completeReceiptReconciliation(params: {
   for (const row of activeRows) {
     const product = productsById[row.baseProductId!];
     const sector = sectorsById[product.sector_id];
-    const sectorName = sector?.name || 'Outros';
+    const sectorName = sanitizeStr(sector?.name || 'Outros', FIELD_LIMITS.SECTOR_NAME_MAX) || 'Outros';
     const sectorId = sector?.id || product.sector_id;
+    const productName = sanitizeStr(product.name, FIELD_LIMITS.PRODUCT_NAME_MAX) || 'Produto';
 
-    const safeQty = round3(Math.max(0.001, row.quantity));
-    const safeDiscount = round2(Math.max(0, row.discount || 0));
-    const safeNetTotal = round2(Math.max(0, row.totalPrice));
+    const safeQty = round3(clampNumber(row.quantity, 0.001, 100000, 1));
+    const safeDiscount = round2(clampNumber(row.discount || 0, 0, 1000000, 0));
+    const safeNetTotal = round2(clampNumber(row.totalPrice, 0, 1000000, 0));
     // Store effective unit price AFTER discount so price comparisons & charts reflect actual paid unit price
-    const effectiveUnitPrice =
-      safeDiscount > 0 ? round2(safeNetTotal / safeQty) : round2(Math.max(0, row.unitPrice));
+    const rawEffectiveUnit =
+      safeDiscount > 0 ? safeNetTotal / safeQty : clampNumber(row.unitPrice, 0, 1000000, 0);
+    const effectiveUnitPrice = round2(clampNumber(rawEffectiveUnit, 0, 1000000, 0));
 
     const candidates = availableExistingByProduct.get(product.id);
     const matchedItem = candidates && candidates.length > 0 ? candidates.shift()! : null;
 
     if (matchedItem) {
       usedExistingIds.add(matchedItem.id);
-      ops.push((b) =>
+      itemAndAliasOps.push((b) =>
         b.update(doc(db, 'workspaces', workspaceId, 'purchase_items', matchedItem.id), {
           base_product_id: product.id,
           receipt_description: sanitizeStr(row.receiptDescription, FIELD_LIMITS.RECEIPT_TEXT_MAX),
@@ -926,14 +968,14 @@ export async function completeReceiptReconciliation(params: {
           purchase_type: header.purchase_type,
           sector_id: sectorId,
           sector_name: sectorName,
-          product_name: product.name,
+          product_name: productName,
           default_unit: product.default_unit,
           updatedAt: serverTimestamp(),
         })
       );
     } else {
       const newItemId = generateId('itm');
-      ops.push((b) =>
+      itemAndAliasOps.push((b) =>
         b.set(doc(db, 'workspaces', workspaceId, 'purchase_items', newItemId), {
           workspace_id: workspaceId,
           purchase_id: purchaseId,
@@ -951,7 +993,7 @@ export async function completeReceiptReconciliation(params: {
           purchase_type: header.purchase_type,
           sector_id: sectorId,
           sector_name: sectorName,
-          product_name: product.name,
+          product_name: productName,
           default_unit: product.default_unit,
           createdAt: serverTimestamp(),
           updatedAt: serverTimestamp(),
@@ -963,11 +1005,33 @@ export async function completeReceiptReconciliation(params: {
   // Delete checklist items that were NOT bought / not in the reconciled receipt
   existingItems.forEach((it) => {
     if (!usedExistingIds.has(it.id)) {
-      ops.push((b) => b.delete(doc(db, 'workspaces', workspaceId, 'purchase_items', it.id)));
+      itemAndAliasOps.push((b) => b.delete(doc(db, 'workspaces', workspaceId, 'purchase_items', it.id)));
     }
   });
 
-  await commitChunked(ops, OperationType.WRITE, `workspaces/${workspaceId}/purchases/${purchaseId}`);
+  await commitChunked(itemAndAliasOps, OperationType.WRITE, purchasePath, {
+    chunkSize: 4,
+    parallel: true,
+  });
+
+  // Step 3: Finalize the purchase as 'completed' now that every item & alias is committed
+  try {
+    await updateDoc(doc(db, 'workspaces', workspaceId, 'purchases', purchaseId), {
+      date: header.date,
+      month,
+      store_name: cleanStore,
+      purchase_type: header.purchase_type,
+      status: 'completed',
+      total_paid: totalPaid,
+      total_discount: totalDiscount,
+      items_total: itemsTotal,
+      items_count: activeRows.length,
+      updatedAt: serverTimestamp(),
+    });
+  } catch (error) {
+    handleFirestoreError(error, OperationType.UPDATE, purchasePath);
+  }
+
   return purchaseId;
 }
 
@@ -982,6 +1046,7 @@ export async function clonePurchaseToNewList(
   sectorsById: Record<string, Sector>
 ): Promise<string> {
   const newPurchaseId = generateId('pur');
+  const purchasePath = `workspaces/${workspaceId}/purchases/${newPurchaseId}`;
   const today = getTodayISO();
   const month = today.slice(0, 7);
 
@@ -1003,10 +1068,11 @@ export async function clonePurchaseToNewList(
   });
 
   const entries = Array.from(uniqueMap.values());
-  const ops: Array<(b: WriteBatch) => void> = [];
 
-  ops.push((b) =>
-    b.set(doc(db, 'workspaces', workspaceId, 'purchases', newPurchaseId), {
+  // Step 1: Create the parent open purchase first so item batches pass existsAfter(purchase)
+  try {
+    const now = serverTimestamp();
+    await setDoc(doc(db, 'workspaces', workspaceId, 'purchases', newPurchaseId), {
       workspace_id: workspaceId,
       date: today,
       month,
@@ -1016,21 +1082,24 @@ export async function clonePurchaseToNewList(
       total_paid: 0,
       items_total: 0,
       items_count: entries.length,
-      createdAt: serverTimestamp(),
-      updatedAt: serverTimestamp(),
-    })
-  );
+      createdAt: now,
+      updatedAt: now,
+    });
+  } catch (error) {
+    handleFirestoreError(error, OperationType.CREATE, purchasePath);
+  }
 
-  entries.forEach(({ product, sector, qty }) => {
+  // Step 2: Create cloned items in safe 4-op chunks
+  const itemOps: Array<(b: WriteBatch) => void> = entries.map(({ product, sector, qty }) => {
     const itemId = generateId('itm');
-    ops.push((b) =>
+    return (b) =>
       b.set(doc(db, 'workspaces', workspaceId, 'purchase_items', itemId), {
         workspace_id: workspaceId,
         purchase_id: newPurchaseId,
         base_product_id: product.id,
         receipt_description: '',
         is_checked: false,
-        quantity: qty,
+        quantity: round3(clampNumber(qty, 0.001, 100000, 1)),
         unit_price: 0,
         total_price: 0,
         purchase_status: 'open',
@@ -1039,16 +1108,18 @@ export async function clonePurchaseToNewList(
         store_name: '',
         purchase_type: sourcePurchase.purchase_type,
         sector_id: sector?.id || product.sector_id,
-        sector_name: sector?.name || 'Outros',
-        product_name: product.name,
+        sector_name: sanitizeStr(sector?.name || 'Outros', FIELD_LIMITS.SECTOR_NAME_MAX) || 'Outros',
+        product_name: sanitizeStr(product.name, FIELD_LIMITS.PRODUCT_NAME_MAX) || 'Produto',
         default_unit: product.default_unit,
         createdAt: serverTimestamp(),
         updatedAt: serverTimestamp(),
-      })
-    );
+      });
   });
 
-  await commitChunked(ops, OperationType.CREATE, `workspaces/${workspaceId}/purchases/${newPurchaseId}`);
+  await commitChunked(itemOps, OperationType.CREATE, purchasePath, {
+    chunkSize: 4,
+    parallel: true,
+  });
   return newPurchaseId;
 }
 
@@ -1057,10 +1128,18 @@ export async function deletePurchaseAndItems(
   purchaseId: string,
   purchaseItems: PurchaseItem[]
 ): Promise<void> {
-  const ops: Array<(b: WriteBatch) => void> = [];
-  purchaseItems.forEach((it) => {
-    ops.push((b) => b.delete(doc(db, 'workspaces', workspaceId, 'purchase_items', it.id)));
+  const purchasePath = `workspaces/${workspaceId}/purchases/${purchaseId}`;
+  const itemDeleteOps: Array<(b: WriteBatch) => void> = purchaseItems.map((it) => (b) =>
+    b.delete(doc(db, 'workspaces', workspaceId, 'purchase_items', it.id))
+  );
+  await commitChunked(itemDeleteOps, OperationType.DELETE, purchasePath, {
+    chunkSize: 8,
+    parallel: true,
   });
-  ops.push((b) => b.delete(doc(db, 'workspaces', workspaceId, 'purchases', purchaseId)));
-  await commitChunked(ops, OperationType.DELETE, `workspaces/${workspaceId}/purchases/${purchaseId}`);
+  await commitChunked(
+    [(b) => b.delete(doc(db, 'workspaces', workspaceId, 'purchases', purchaseId))],
+    OperationType.DELETE,
+    purchasePath,
+    { chunkSize: 1 }
+  );
 }

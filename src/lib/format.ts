@@ -112,6 +112,15 @@ export function normalizeReceiptText(str: string): string {
   return str.trim().replace(/\s+/g, ' ').toUpperCase();
 }
 
+export function normalizeForMatch(str: string): string {
+  return str
+    .normalize('NFD')
+    .replace(/[\u0300-\u036f]/g, '')
+    .trim()
+    .replace(/\s+/g, ' ')
+    .toUpperCase();
+}
+
 export function parseDecimalInput(raw: string): number {
   const cleaned = raw
     .replace(/R\$/gi, '')

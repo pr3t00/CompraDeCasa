@@ -22,6 +22,7 @@ import {
   formatBRL,
   generateId,
   getTodayISO,
+  normalizeForMatch,
   normalizeReceiptText,
   parseDecimalInput,
   round2,
@@ -96,6 +97,29 @@ export const ReceiptImportModal: React.FC<Props> = ({ purchase, onClose, onCompl
     return purchaseItems.filter((i) => i.purchase_id === purchase.id);
   }, [purchase, purchaseItems]);
 
+  // Accent/case/whitespace-insensitive lookups so existing catalog products and aliases
+  // are automatically matched even before an alias has been persisted.
+  const aliasesByLooseText = useMemo(() => {
+    const map: Record<string, string> = {};
+    Object.values(aliasesByNormalizedText).forEach((al) => {
+      if (productsById[al.base_product_id]) {
+        map[normalizeForMatch(al.receipt_text)] = al.base_product_id;
+      }
+    });
+    return map;
+  }, [aliasesByNormalizedText, productsById]);
+
+  const productsByMatchName = useMemo(() => {
+    const map: Record<string, string> = {};
+    baseProducts.forEach((p) => {
+      const key = normalizeForMatch(p.name);
+      if (key && !map[key]) {
+        map[key] = p.id;
+      }
+    });
+    return map;
+  }, [baseProducts]);
+
   const totalPaid = useMemo(() => {
     const val = parseDecimalInput(totalPaidRaw);
     return Number.isFinite(val) && val >= 0 ? round2(val) : 0;
@@ -148,8 +172,15 @@ export const ReceiptImportModal: React.FC<Props> = ({ purchase, onClose, onCompl
 
     const mapped: ReconciliationRow[] = result.items.map((item) => {
       const norm = normalizeReceiptText(item.description);
-      const alias = aliasesByNormalizedText[norm];
-      const matchedId = alias && productsById[alias.base_product_id] ? alias.base_product_id : null;
+      const loose = normalizeForMatch(item.description);
+      const exactAlias = aliasesByNormalizedText[norm];
+      const matchedId =
+        (exactAlias && productsById[exactAlias.base_product_id]
+          ? exactAlias.base_product_id
+          : null) ||
+        aliasesByLooseText[loose] ||
+        productsByMatchName[loose] ||
+        null;
       return {
         rowId: generateId('row'),
         receiptDescription: item.description,
@@ -571,8 +602,12 @@ export const ReceiptImportModal: React.FC<Props> = ({ purchase, onClose, onCompl
                   const linkedSector = linkedProduct ? sectorsById[linkedProduct.sector_id] : null;
                   const needsLink = !row.isIgnored && !linkedProduct;
                   const queryText = rowSearchQuery[row.rowId] || '';
+                  const normalizedQuery = normalizeForMatch(queryText);
                   const matches = baseProducts
-                    .filter((p) => !queryText.trim() || p.name.toLowerCase().includes(queryText.trim().toLowerCase()))
+                    .filter(
+                      (p) =>
+                        !normalizedQuery || normalizeForMatch(p.name).includes(normalizedQuery)
+                    )
                     .slice(0, 8);
 
                   return (
